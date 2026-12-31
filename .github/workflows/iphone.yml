@@ -1,0 +1,77 @@
+name: LoomVision iPhone diagnostic
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency: loomvision-iphone
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: CyanBridge
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: FerSaiyan/Alternative-HeyCyan-App-and-SDK
+          ref: e60109f599d46d7a4d52ff8ec4d866c89767af03
+          path: CyanBridge
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
+      - name: Apply diagnostics
+        run: |
+          git apply --check ../patches/001-tunebuds-probe.patch
+          git apply ../patches/001-tunebuds-probe.patch
+          git diff --check
+          python3 ios/scripts/verify_kmp_host.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: CyanBridge/android/CyanBridge/**/*.gradle*
+      - name: Test TuneBuds protocol
+        working-directory: CyanBridge/android/CyanBridge
+        run: ./gradlew --no-daemon :shared:portabilityTest --tests '*TuneBudsSessionTest'
+      - name: Prepare local model frameworks
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          ios/scripts/build_llama_xcframework.sh
+          curl -fsSL -o "$RUNNER_TEMP/litertlm.zip" https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.0/CLiteRTLM.xcframework.zip
+          echo "ae6b2b2ea3e46964152110ad5bd64b754f39273add2eb4cc417bbbbd72c5e6e7  $RUNNER_TEMP/litertlm.zip" | shasum -a 256 -c -
+          ditto -x -k "$RUNNER_TEMP/litertlm.zip" ios/LocalModels/Frameworks
+      - name: Build unsigned device app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          xcodebuild -project ios/QCSDKDemo.xcodeproj -scheme CyanBridgeKMPHost \
+            -configuration Debug -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ENABLE_USER_SCRIPT_SANDBOXING=NO build
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphoneos/CyanBridgeKMPHost.app"
+          test -s "$app/CyanBridgeKMPHost"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/CyanBridgeKMPHost.app"
+          cd "$RUNNER_TEMP/ipa"
+          ditto -c -k --keepParent Payload LoomVision-unsigned.ipa
+          shasum -a 256 LoomVision-unsigned.ipa > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LoomVision-iphone-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/ipa/LoomVision-unsigned.ipa
+            ${{ runner.temp }}/ipa/SHA256SUMS
+          retention-days: 3
+          if-no-files-found: error

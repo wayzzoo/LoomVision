@@ -1,0 +1,75 @@
+--- a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/devices/tunebuds/TuneBudsSession.kt
++++ b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/devices/tunebuds/TuneBudsSession.kt
+@@ -74,4 +74,6 @@
+     val resolution: Int? = null,
+     val supportOpus: Int? = null,
++    val wakeMode: Int? = null,
++    val firstB2Bytes: Int? = null,
+     val supportAiChat: Int? = null,
+     val supportAppList: Int? = null,
+@@ -92,3 +94,5 @@
+ class TuneBudsSession(private val transport: TuneBudsTransport) {
++    // A passive observation window; never install a microphone listener or retain audio.
++    private var probeStartedMs: Long? = null
+     private val decoder = TuneBudsFrameDecoder()
+     private val writeMutex = Mutex()
+@@ -176,3 +180,4 @@
+     fun reset() {
++        probeStartedMs = null
+         decoder.reset()
+         nextHostSequence = 0
+@@ -542,4 +547,14 @@
++            TuneBudsProtocol.CMD_AI_RECORD_DATA -> if (notification && payload.isNotEmpty()) {
++                val start = probeStartedMs
++                if (start != null) {
++                    probeStartedMs = null
++                    if (nowMs() - start in 0L..5000L) _state.value = current.copy(firstB2Bytes = payload.size)
++                }
++            }
+             TuneBudsProtocol.CMD_AI_CHAT_STATE -> if (notification && micAudioListener == null) {
++                probeStartedMs = null
+                 when (val mode = TuneBudsProtocol.parseStatus(payload)) {
+                     TuneBudsProtocol.AI_CHAT_OPEN_SCO, TuneBudsProtocol.AI_CHAT_OPEN_OPUS -> {
++                        if (mode == TuneBudsProtocol.AI_CHAT_OPEN_OPUS) probeStartedMs = nowMs()
++                        _state.value = current.copy(wakeMode = mode, firstB2Bytes = null)
+                         PlatformLogger.i(TAG, "TuneBuds opened an AI chat (mode=$mode): wake event")
+--- a/android/CyanBridge/shared/src/iosMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/IosTuneBudsGlasses.kt
++++ b/android/CyanBridge/shared/src/iosMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/IosTuneBudsGlasses.kt
+@@ -117,3 +117,6 @@
+         val info = listOfNotNull(
++            state.wakeMode?.let { mode ->
++                "Mode $mode · B2 (5 s): " + (state.firstB2Bytes?.let { "$it B" } ?: "—")
++            },
+             state.model?.let { getString(Res.string.i18n_ios_glasses_model, it) },
+             state.firmwareVersion?.let { getString(Res.string.i18n_ios_glasses_firmware, it) },
+--- a/android/CyanBridge/shared/src/commonTest/kotlin/com/fersaiyan/cyanbridge/shared/devices/tunebuds/TuneBudsSessionTest.kt
++++ b/android/CyanBridge/shared/src/commonTest/kotlin/com/fersaiyan/cyanbridge/shared/devices/tunebuds/TuneBudsSessionTest.kt
+@@ -56,3 +56,28 @@
+     private fun sessionWith(glasses: FakeGlasses) = TuneBudsSession(glasses).also { glasses.session = it }
+ 
++    @Test
++    fun probeOnlyObservesFirstDataNotificationAfterOpusWake() {
++        val glasses = FakeGlasses()
++        val session = sessionWith(glasses)
++        fun wake(mode: Int) = glasses.notify(TuneBudsProtocol.CMD_AI_CHAT_STATE, byteArrayOf(mode.toByte()))
++        fun data(size: Int) = glasses.notify(TuneBudsProtocol.CMD_AI_RECORD_DATA, ByteArray(size))
++        data(12)
++        assertNull(session.state.value.firstB2Bytes)
++        wake(2)
++        assertEquals(2, session.state.value.wakeMode)
++        glasses.reply(TuneBudsProtocol.CMD_AI_RECORD_DATA, TuneBudsFrameType.RESPONSE, ByteArray(9))
++        assertNull(session.state.value.firstB2Bytes)
++        data(48)
++        data(10)
++        assertEquals(48, session.state.value.firstB2Bytes)
++        wake(1)
++        data(8)
++        assertNull(session.state.value.firstB2Bytes)
++        wake(2)
++        session.reset()
++        data(8)
++        assertNull(session.state.value.wakeMode)
++        assertNull(session.state.value.firstB2Bytes)
++    }
++
+     private fun info(vararg types: Int) = TuneBudsProtocol.deviceInfoQuery(*types)
