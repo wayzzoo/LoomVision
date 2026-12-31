@@ -49,6 +49,10 @@ struct RendererTests {
         let sourceTimes = try timestamps(video)
         report("Source timestamps: \(sourceTimes)")
         precondition(sourceTimes.count == 12)
+        for i in 0..<12 {
+            let expected = Double((i / 2) * 3 + i % 2) / 30
+            precondition(abs(sourceTimes[i] - expected) < 0.003)
+        }
         for stabilize in [true, false] {
             let result = root.appendingPathComponent("output-\(stabilize).mp4")
             var updates = [Int]()
@@ -94,7 +98,8 @@ struct RendererTests {
     static func makeClip(_ url: URL) throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let sink = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 240
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 240,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: sink, sourcePixelBufferAttributes: nil)
         writer.add(sink)
@@ -120,14 +125,21 @@ struct RendererTests {
     static func timestamps(_ url: URL) throws -> [Double] {
         let asset = AVURLAsset(url: url)
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: asset.tracks(withMediaType: .video)[0], outputSettings: nil)
+        // Compressed streams can include non-display samples and timestamp markers.
+        // Compare actual decoded images in presentation order, like the renderer.
+        let output = AVAssetReaderTrackOutput(track: asset.tracks(withMediaType: .video)[0], outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ])
         reader.add(output)
         precondition(reader.startReading())
         var times = [Double]()
         while let sample = output.copyNextSampleBuffer() {
-            times.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            precondition(CMSampleBufferGetImageBuffer(sample) != nil)
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            precondition(pts.isFinite)
+            times.append(pts)
         }
         precondition(reader.status == .completed)
-        return times.sorted()
+        return times
     }
 }
