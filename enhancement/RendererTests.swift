@@ -114,7 +114,7 @@ struct RendererTests {
         do {
             let file = try AVAudioFile(forWriting: url, settings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000
+                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000
             ])
             let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 9600)!
             buffer.frameLength = 9600
