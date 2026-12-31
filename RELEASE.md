@@ -1,15 +1,19 @@
-## LoomVision 0.1.0-alpha.2 — Offline photo and video export
+## LoomVision 0.1.0-alpha.3 — Color and light
 
 Unofficial build based on [CyanBridge e60109f5](https://github.com/FerSaiyan/Alternative-HeyCyan-App-and-SDK/tree/e60109f599d46d7a4d52ff8ec4d866c89767af03).
 
 Import originals, then open Recordings → synced media gallery. Long-press
 a JPEG or video. Allow adding to Photos and keep the app open during export.
 
-- JPEG: noise reduction, up to 2× Lanczos enlargement, mild sharpening.
-- MP4/MOV: motion-aware two-frame filtering, spatial denoising, scaling
-  (848×624 → 1468×1080), H.264 and AAC output. Full frame or optional
-  translation stabilization with 4.5% crop per edge. Progress and cancel.
-- The original stays in LoomVision. Allow about 80 MB per minute plus
+- Choose **Цвет и свет**, pick a frame and try Баланс, Тёплый, Вечер or
+  Контраст. Adjust exposure, shadows, highlights, contrast, warmth, tint,
+  saturation, detail and noise reduction. «До» compares the source frame.
+- JPEG: up to 2× Lanczos enlargement. Video: HEVC when supported, H.264
+  fallback, standard AAC passthrough. Optional 2× mode up to 3200×2400.
+- The still preview excludes temporal filtering and stabilization. Export
+  uses up to three frames, with optional translation stabilization (4.5%
+  crop per edge). The same look applies to the whole clip.
+- The original stays in LoomVision. Allow up to 190 MB per minute plus
   space for the Photos copy. Processing is local, after capture. Fast motion
   may produce artifacts. Compare the copy with the original before sharing.
 - No change to glasses firmware or capture settings. Alpha.1 diagnostics remain.

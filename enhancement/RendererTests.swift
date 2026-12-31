@@ -30,6 +30,29 @@ struct RendererTests {
         try LoomRenderer().photo(input, output)
         let unchanged = try Data(contentsOf: input)
         precondition(original == unchanged)
+        report("Color preview and adjustable exposure")
+        let dark = root.appendingPathComponent("dark.jpg")
+        let bright = root.appendingPathComponent("bright.jpg")
+        let baseline = root.appendingPathComponent("before.jpg")
+        let low = LoomRenderer(grade: LoomGrade(exposure: -1))
+        let high = LoomRenderer(grade: LoomGrade(exposure: 1))
+        try low.preview(image, original: false, video: true, output: dark)
+        try high.preview(image, original: false, video: true, output: bright)
+        try high.preview(image, original: true, video: true, output: baseline)
+        func green(_ url: URL) -> Int {
+            let frame = CIImage(contentsOf: url)!
+            precondition(frame.extent.size == CGSize(width: 960, height: 720))
+            var pixel = [UInt8](repeating: 0, count: 4)
+            pixel.withUnsafeMutableBytes { raw in
+                CIContext().render(frame, toBitmap: raw.baseAddress!, rowBytes: 4,
+                    bounds: CGRect(x: 300, y: 300, width: 1, height: 1),
+                    format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            }
+            return Int(pixel[1])
+        }
+        precondition(green(dark) < green(baseline) && green(baseline) < green(bright))
+        precondition(LoomRenderer.videoSize(bounds.size, large: true) == CGSize(width: 3200, height: 2400))
+        precondition(LoomRenderer.videoSize(bounds.size) == bounds.size)
         precondition(CIImage(contentsOf: output)?.extent.size == CGSize(width: 3200, height: 2400))
         precondition(LoomRenderer.videoSize(CGSize(width: 848, height: 624)) == CGSize(width: 1468, height: 1080))
         precondition(LoomRenderer.videoSize(CGSize(width: 624, height: 848)) == CGSize(width: 1080, height: 1468))
@@ -71,7 +94,77 @@ struct RendererTests {
             let track = AVURLAsset(url: result).tracks(withMediaType: .video).first
             precondition(track?.naturalSize == CGSize(width: 640, height: 480))
         }
-        print("Photo, cancellation, translation, scale, VFR and both video modes passed")
+        report("Checking 16 kHz mono AAC passthrough")
+        let withSound = root.appendingPathComponent("audio-input.mp4")
+        let processed = root.appendingPathComponent("audio-output.mp4")
+        try addAudio(video, withSound)
+        try LoomRenderer().video(withSound, processed, stabilize: false, large: true) { _ in }
+        let beforeAudio = try audioPackets(withSound)
+        let afterAudio = try audioPackets(processed)
+        precondition(beforeAudio.count > 4)
+        precondition(afterAudio.count > 4)
+        // MP4 muxers may trim AAC padding at either end. Compare interior data.
+        let middle = beforeAudio[beforeAudio.count/2]
+        precondition(afterAudio.contains { $0.0 == middle.0 && abs($0.1-middle.1) < 0.003 })
+        print("Photo, color, cancellation, translation, scale, VFR, audio and both video modes passed")
+    }
+
+    static func addAudio(_ input: URL, _ output: URL) throws {
+        let url = output.deletingLastPathComponent().appendingPathComponent("tone.m4a")
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000
+            ])
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 9600)!
+            buffer.frameLength = 9600
+            for i in 0..<9600 { buffer.floatChannelData![0][i] = Float(sin(Double(i)*0.16)*0.1) }
+            try file.write(from: buffer)
+        }
+        let mix = AVMutableComposition()
+        for (src, kind) in [(input, AVMediaType.video), (url, AVMediaType.audio)] {
+            let asset = AVURLAsset(url: src)
+            let destination = mix.addMutableTrack(withMediaType: kind, preferredTrackID: kCMPersistentTrackID_Invalid)!
+            let track = asset.tracks(withMediaType: kind)[0]
+            try destination.insertTimeRange(track.timeRange, of: track, at: .zero)
+        }
+        let session = AVAssetExportSession(asset: mix, presetName: AVAssetExportPresetPassthrough)!
+        session.outputURL = output
+        session.outputFileType = .mp4
+        let done = DispatchSemaphore(value: 0)
+        session.exportAsynchronously { done.signal() }
+        precondition(done.wait(timeout: .now()+30) == .success && session.status == .completed)
+    }
+
+    static func audioPackets(_ url: URL) throws -> [(Data,Double)] {
+        let asset = AVURLAsset(url: url)
+        let reader = try AVAssetReader(asset: asset)
+        let track = asset.tracks(withMediaType: .audio)[0]
+        let stream = CMAudioFormatDescriptionGetStreamBasicDescription(track.formatDescriptions[0] as! CMFormatDescription)!.pointee
+        precondition(stream.mSampleRate == 16000 && stream.mChannelsPerFrame == 1)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        precondition(reader.startReading())
+        var packets = [(Data,Double)]()
+        while let sample = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            var start = 0
+            for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                let count = CMSampleBufferGetSampleSize(sample, at: index)
+                if count == 0 { continue }
+                var bytes = Data(count: count)
+                let status = bytes.withUnsafeMutableBytes { raw in
+                    CMBlockBufferCopyDataBytes(block, atOffset: start, dataLength: count, destination: raw.baseAddress!)
+                }
+                precondition(status == noErr)
+                var timing = CMSampleTimingInfo()
+                precondition(CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing) == noErr)
+                packets.append((bytes, timing.presentationTimeStamp.seconds))
+                start += count
+            }
+        }
+        precondition(reader.status == .completed)
+        return packets
     }
 
     static func frame(_ shift: Int) -> CVPixelBuffer {

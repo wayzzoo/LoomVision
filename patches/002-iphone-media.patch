@@ -1,15 +1,23 @@
 diff --git a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
-index 3a91203..f0b2b89 100644
+index 3a91203..757d6a1 100644
 --- a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
 +++ b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
-@@ -1,6 +1,36 @@
+@@ -1,6 +1,44 @@
  package com.fersaiyan.cyanbridge.shared.platform
  
  import androidx.compose.ui.graphics.ImageBitmap
 +import androidx.compose.runtime.mutableStateOf
 +
++data class LoomLook(
++    val exposure: Float = 0f, val contrast: Float = .48f,
++    val shadows: Float = .02f, val highlights: Float = -.10f,
++    val saturation: Float = 1.10f, val warmth: Float = .012f,
++    val tint: Float = .018f, val detail: Float = .95f, val denoise: Float = 1f,
++)
++
 +interface LoomExportBridge {
-+    fun exportCopy(path: String, stabilize: Boolean)
++    fun preview(path: String, look: LoomLook, position: Float, original: Boolean): String?
++    fun exportCopy(path: String, stabilize: Boolean, large: Boolean, look: LoomLook)
 +    fun cancelExport()
 +}
 +
@@ -19,12 +27,12 @@ index 3a91203..f0b2b89 100644
 +    internal val busy = mutableStateOf(false)
 +    internal val message = mutableStateOf("")
 +
-+    internal fun start(path: String, stabilize: Boolean) {
++    internal fun start(path: String, stabilize: Boolean, large: Boolean, look: LoomLook) {
 +        val exporter = bridge ?: return
 +        if (busy.value) return
 +        busy.value = true
 +        message.value = "Обработка… Оставьте LoomVision открытым."
-+        exporter.exportCopy(path, stabilize)
++        exporter.exportCopy(path, stabilize, large, look)
 +    }
 +
 +    fun progress(percent: Int) {
@@ -40,18 +48,163 @@ index 3a91203..f0b2b89 100644
  /**
   * Platform hooks for the shared media destination. The iOS host installs them;
 diff --git a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
-index 25b9116..fc054a2 100755
+index 25b9116..0e8ef04 100755
 --- a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
 +++ b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
-@@ -55,6 +55,7 @@ import androidx.compose.ui.layout.ContentScale
+@@ -55,11 +55,140 @@ import androidx.compose.ui.layout.ContentScale
  import androidx.compose.ui.text.style.TextAlign
  import androidx.compose.ui.unit.dp
  import com.fersaiyan.cyanbridge.shared.recordings.SyncedMediaItem
 +import com.fersaiyan.cyanbridge.shared.platform.LoomExport
++import com.fersaiyan.cyanbridge.shared.platform.LoomLook
++import com.fersaiyan.cyanbridge.shared.platform.SharedMediaHooks
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.Button
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.Slider
++import androidx.compose.material3.Switch
++import androidx.compose.material3.TextButton
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++import kotlin.math.roundToInt
  import com.fersaiyan.cyanbridge.shared.generated.resources.*
  import com.fersaiyan.cyanbridge.shared.ui.components.CyanBridgeLoadingIndicator
  import org.jetbrains.compose.resources.ExperimentalResourceApi
-@@ -102,6 +103,27 @@ fun SyncedMediaGalleryScreen(
+ import org.jetbrains.compose.resources.stringResource
+ 
++private val loomLooks = listOf(
++    "Баланс" to LoomLook(),
++    "Тёплый" to LoomLook(.12f, .43f, .04f, -.13f, 1.14f, .052f, .016f),
++    "Вечер" to LoomLook(.25f, .32f, .09f, -.18f, 1.08f, .025f, .02f, .65f, 1.3f),
++    "Контраст" to LoomLook(-.04f, .65f, -.025f, -.06f, 1.22f, .008f, .02f, 1.12f),
++    "Сброс" to LoomLook(0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f),
++)
++
++@Composable
++private fun LoomEditor(item: SyncedMediaItem, close: () -> Unit) {
++    val path = item.contentUriString
++    var look by remember { mutableStateOf(LoomLook()) }
++    var original by remember { mutableStateOf(false) }
++    var position by remember { mutableStateOf(.18f) }
++    var stabilize by remember { mutableStateOf(false) }
++    var large by remember { mutableStateOf(false) }
++    var preview by remember { mutableStateOf<ImageBitmap?>(null) }
++    var failed by remember { mutableStateOf(false) }
++    var pending by remember { mutableStateOf(true) }
++    LaunchedEffect(path, position, look, original) {
++        pending = true
++        val settings = look
++        val at = position
++        val before = original
++        delay(130)
++        val result = withContext(Dispatchers.Default + NonCancellable) {
++            val temp = LoomExport.bridge?.preview(path, settings, at, before) ?: return@withContext null
++            try {
++                SharedMediaHooks.loadImage?.invoke(temp)
++            } finally {
++                SharedMediaHooks.deleteMediaFiles?.invoke(listOf(temp))
++            }
++        }
++        if (settings == look && at == position && before == original) {
++            preview = result
++            failed = result == null
++            pending = false
++        }
++    }
++    Scaffold { padding ->
++        Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
++            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
++                horizontalArrangement = Arrangement.SpaceBetween) {
++                TextButton(onClick = close) { Text("Назад") }
++                Text("Цвет и свет", style = MaterialTheme.typography.titleMedium)
++                TextButton(onClick = { original = !original }) { Text(if (original) "После" else "До") }
++            }
++            Box(Modifier.fillMaxWidth().weight(.40f).background(androidx.compose.ui.graphics.Color.Black),
++                contentAlignment = Alignment.Center) {
++                preview?.let { Image(it, "Предпросмотр", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
++                Text(when {
++                    pending -> "Обработка…"
++                    failed -> "Кадр недоступен"
++                    original -> "Оригинал"
++                    else -> "Обработка цвета"
++                }, Modifier.align(Alignment.TopStart).background(androidx.compose.ui.graphics.Color(0xAA000000)).padding(6.dp),
++                    color = androidx.compose.ui.graphics.Color.White, style = MaterialTheme.typography.labelMedium)
++            }
++            if (item.isVideo) {
++                Row(verticalAlignment = Alignment.CenterVertically) {
++                    Text("Кадр ${(position*100).roundToInt()} %", style = MaterialTheme.typography.labelMedium)
++                    Slider(position, { position = it }, Modifier.weight(1f).padding(start = 12.dp), valueRange = 0f..0.99f)
++                }
++            }
++            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                loomLooks.forEach { (name, preset) ->
++                    FilterChip(selected = look == preset, onClick = { look = preset; original = false },
++                        label = { Text(name) })
++                }
++            }
++            Column(Modifier.fillMaxWidth().weight(.60f).verticalScroll(rememberScrollState())) {
++                fun change(next: LoomLook) { look = next; original = false }
++                LoomSlider("Экспозиция", look.exposure, -1.5f..1.5f) { change(look.copy(exposure = it)) }
++                LoomSlider("Светлые области", look.highlights, -0.35f..0.18f) { change(look.copy(highlights = it)) }
++                LoomSlider("Тени", look.shadows, -0.18f..0.35f) { change(look.copy(shadows = it)) }
++                LoomSlider("Контраст", look.contrast, -0.5f..0.8f) { change(look.copy(contrast = it)) }
++                LoomSlider("Температура", look.warmth, -0.15f..0.15f) { change(look.copy(warmth = it)) }
++                LoomSlider("Зелёный ↔ пурпурный", look.tint, -0.12f..0.12f) { change(look.copy(tint = it)) }
++                LoomSlider("Насыщенность", look.saturation, 0f..1.8f) { change(look.copy(saturation = it)) }
++                LoomSlider("Детали", look.detail, 0f..1.5f) { change(look.copy(detail = it)) }
++                LoomSlider("Шумоподавление", look.denoise, 0f..1.5f) { change(look.copy(denoise = it)) }
++                if (item.isVideo) {
++                    Row(verticalAlignment = Alignment.CenterVertically) {
++                        Text("Стабилизация · обрезка краёв", Modifier.weight(1f))
++                        Switch(checked = stabilize, onCheckedChange = { stabilize = it })
++                    }
++                    Row(verticalAlignment = Alignment.CenterVertically) {
++                        Text("Увеличить до 2× · большой файл", Modifier.weight(1f))
++                        Switch(checked = large, onCheckedChange = { large = it })
++                    }
++                    Text("Кадр показывает цвет без стабилизации и межкадровой обработки. Настройки применятся ко всему видео.",
++                        style = MaterialTheme.typography.bodySmall)
++                }
++            }
++            Button(enabled = !pending && !failed && !original, modifier = Modifier.fillMaxWidth(),
++                onClick = {
++                    LoomExport.start(path, stabilize, large, look)
++                    close()
++                }) { Text("Сохранить копию в «Фото»") }
++        }
++    }
++}
++
++@Composable
++private fun LoomSlider(title: String, value: Float, range: ClosedFloatingPointRange<Float>, update: (Float) -> Unit) {
++    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
++        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
++        Text("${(value * 100).roundToInt()}", style = MaterialTheme.typography.labelMedium)
++    }
++    Slider(value, update, Modifier.fillMaxWidth(), valueRange = range)
++}
++
+ @OptIn(ExperimentalMaterial3Api::class, ExperimentalResourceApi::class)
+ @Composable
+ fun SyncedMediaGalleryScreen(
+@@ -74,6 +203,11 @@ fun SyncedMediaGalleryScreen(
+     onDeleteItems: (List<SyncedMediaItem>) -> Unit,
+ ) {
+     var selectedItems by remember { mutableStateOf<Set<SyncedMediaItem>>(emptySet()) }
++    var editing by remember { mutableStateOf<SyncedMediaItem?>(null) }
++    editing?.let { item ->
++        LoomEditor(item) { editing = null }
++        return
++    }
+ 
+     if (selectedItems.isNotEmpty()) {
+         ModalBottomSheet(
+@@ -102,6 +236,20 @@ fun SyncedMediaGalleryScreen(
                      Column(
                          modifier = Modifier.padding(8.dp),
                      ) {
@@ -60,26 +213,19 @@ index 25b9116..fc054a2 100755
 +                            chosen.contentUriString.substringAfterLast('.').lowercase() in
 +                                setOf("jpg", "jpeg", "mp4", "mov")
 +                        ) {
-+                            val options = if (chosen.isVideo) listOf(true, false) else listOf(false)
-+                            for (stabilize in options) {
-+                                DropdownMenuItem(
-+                                    enabled = !LoomExport.busy.value,
-+                                    text = { Text(when {
-+                                        stabilize -> "Улучшить и стабилизировать · обрезка краёв"
-+                                        chosen.isVideo -> "Улучшить видео · полный кадр"
-+                                        else -> "Улучшить и увеличить фото до 2×"
-+                                    }) },
-+                                    onClick = {
-+                                        selectedItems = emptySet()
-+                                        LoomExport.start(chosen.contentUriString, stabilize)
-+                                    },
-+                                )
-+                            }
++                            DropdownMenuItem(
++                                enabled = !LoomExport.busy.value,
++                                text = { Text("Цвет и свет · улучшить копию") },
++                                onClick = {
++                                    selectedItems = emptySet()
++                                    editing = chosen
++                                },
++                            )
 +                        }
                          DropdownMenuItem(
                              text = { Text(stringResource(Res.string.media_share), style = MaterialTheme.typography.bodyLarge) },
                              onClick = {
-@@ -118,6 +140,7 @@ fun SyncedMediaGalleryScreen(
+@@ -118,6 +266,7 @@ fun SyncedMediaGalleryScreen(
                          )
                          DropdownMenuItem(
                              text = { Text(stringResource(Res.string.media_delete), style = MaterialTheme.typography.bodyLarge) },
@@ -87,7 +233,7 @@ index 25b9116..fc054a2 100755
                              onClick = {
                                  onDeleteItems(selectedItems.toList())
                                  selectedItems = emptySet()
-@@ -204,11 +227,19 @@ fun SyncedMediaGalleryScreen(
+@@ -204,11 +353,19 @@ fun SyncedMediaGalleryScreen(
                      contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                      shape = MaterialTheme.shapes.large,
                  ) {
@@ -113,7 +259,7 @@ index 25b9116..fc054a2 100755
              }
              when {
 diff --git a/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift b/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
-index 0fe6df3..2f5ba0e 100755
+index 0fe6df3..97a1979 100755
 --- a/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
 +++ b/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
 @@ -1,5 +1,9 @@
@@ -134,7 +280,7 @@ index 0fe6df3..2f5ba0e 100755
          VendorGlassesSetup.register()
          SdkGlassesSetup.register()
          IosSecurityBridgeImpl.register()
-@@ -90,3 +95,75 @@ struct ComposeView: UIViewControllerRepresentable {
+@@ -90,3 +95,119 @@ struct ComposeView: UIViewControllerRepresentable {
  
      func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
  }
@@ -145,9 +291,53 @@ index 0fe6df3..2f5ba0e 100755
 +    private var active: LoomRenderer?
 +    private var previousIdle = false
 +
-+    func exportCopy(path: String, stabilize: Bool) {
++    private let stills = NSCache<NSString, CIImage>()
++
++    private func grade(_ look: LoomLook) -> LoomGrade {
++        LoomGrade(exposure: look.exposure, contrast: look.contrast, shadows: look.shadows,
++                  highlights: look.highlights, saturation: look.saturation, warmth: look.warmth,
++                  tint: look.tint, detail: look.detail, denoise: look.denoise)
++    }
++
++    func preview(path: String, look: LoomLook, position: Float, original: Bool) -> String? {
++        autoreleasepool {
++            let url = URL(fileURLWithPath: path)
++            let video = ["mov", "mp4"].contains(url.pathExtension.lowercased())
++            let key = "\(path)|\(position)" as NSString
++            let frame: CIImage
++            if let cached = stills.object(forKey: key) {
++                frame = cached
++            } else {
++                if video {
++                    let asset = AVURLAsset(url: url)
++                    guard asset.duration.seconds.isFinite, asset.duration.seconds > 0 else { return nil }
++                    let generator = AVAssetImageGenerator(asset: asset)
++                    generator.appliesPreferredTrackTransform = true
++                    let time = CMTime(seconds: Double(position)*asset.duration.seconds, preferredTimescale: 600)
++                    guard let cg = try? generator.copyCGImage(at: time, actualTime: nil) else { return nil }
++                    frame = CIImage(cgImage: cg)
++                } else {
++                    guard let photo = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { return nil }
++                    frame = photo
++                }
++                guard !frame.extent.isEmpty, frame.extent.width * frame.extent.height <= 24_000_000 else { return nil }
++                stills.countLimit = 1
++                stills.setObject(frame, forKey: key)
++            }
++            let output = temporary("jpg")
++            do {
++                try LoomRenderer(grade: grade(look)).preview(frame, original: original, video: video, output: output)
++                return output.path
++            } catch {
++                try? FileManager.default.removeItem(at: output)
++                return nil
++            }
++        }
++    }
++
++    func exportCopy(path: String, stabilize: Bool, large: Bool, look: LoomLook) {
 +        guard active == nil else { return }
-+        let job = LoomRenderer()
++        let job = LoomRenderer(grade: grade(look))
 +        active = job
 +        previousIdle = UIApplication.shared.isIdleTimerDisabled
 +        UIApplication.shared.isIdleTimerDisabled = true
@@ -162,7 +352,7 @@ index 0fe6df3..2f5ba0e 100755
 +            self.queue.async {
 +                do {
 +                    if video {
-+                        try job.video(input, output, stabilize: stabilize) { percent in
++                        try job.video(input, output, stabilize: stabilize, large: large) { percent in
 +                            DispatchQueue.main.async {
 +                                if self.active === job { LoomExport.shared.progress(percent: Int32(percent)) }
 +                            }
