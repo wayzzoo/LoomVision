@@ -4,7 +4,19 @@ import Foundation
 
 @main
 struct RendererTests {
+    static func report(_ message: String) {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
+    }
+
+    static func precondition(_ result: Bool, line: Int = #line) {
+        if !result {
+            report("FAILED RendererTests.swift:\(line)")
+            exit(1)
+        }
+    }
+
     static func main() throws {
+        report("Starting photo tests")
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: root, withIntermediateDirectories: true)
@@ -28,17 +40,27 @@ struct RendererTests {
             fatalError("cancelled photo was rendered")
         } catch { precondition(cancelled.cancelled) }
 
+        report("Testing translation")
         let first = frame(0)
         precondition(LoomRenderer.translation(first, frame(8)) == CGPoint(x: 8, y: 0))
         let video = root.appendingPathComponent("source.mp4")
+        report("Writing VFR source")
         try makeClip(video)
         let sourceTimes = try timestamps(video)
+        report("Source timestamps: \(sourceTimes)")
         precondition(sourceTimes.count == 12)
         for stabilize in [true, false] {
             let result = root.appendingPathComponent("output-\(stabilize).mp4")
             var updates = [Int]()
-            try LoomRenderer().video(video, result, stabilize: stabilize) { updates.append($0) }
+            report("Export stabilize=\(stabilize)")
+            do {
+                try LoomRenderer().video(video, result, stabilize: stabilize) { updates.append($0) }
+            } catch {
+                report("Export failed: \(error), progress \(updates)")
+                throw error
+            }
             let times = try timestamps(result)
+            report("Result timestamps: \(times)")
             precondition(!updates.isEmpty && updates == updates.sorted())
             precondition(times.count == sourceTimes.count)
             for (a,b) in zip(sourceTimes,times) { precondition(abs(a-b) < 0.003) }

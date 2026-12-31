@@ -41,7 +41,7 @@ jobs:
           python3 ios/scripts/verify_kmp_host.py
       - name: Test offline photo and variable-rate video export
         run: |
-          xcrun swiftc -O -swift-version 5 ios/CyanBridgeKMPHost/LoomRenderer.swift \
+          xcrun swiftc -g -swift-version 5 ios/CyanBridgeKMPHost/LoomRenderer.swift \
             ../enhancement/RendererTests.swift -o "$RUNNER_TEMP/renderer-tests"
           "$RUNNER_TEMP/renderer-tests"
       - uses: actions/setup-java@v4
