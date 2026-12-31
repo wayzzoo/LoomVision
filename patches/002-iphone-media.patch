@@ -1,0 +1,248 @@
+diff --git a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
+index 3a91203..f0b2b89 100644
+--- a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
++++ b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/platform/SharedMediaHooks.kt
+@@ -1,6 +1,36 @@
+ package com.fersaiyan.cyanbridge.shared.platform
+ 
+ import androidx.compose.ui.graphics.ImageBitmap
++import androidx.compose.runtime.mutableStateOf
++
++interface LoomExportBridge {
++    fun exportCopy(path: String, stabilize: Boolean)
++    fun cancelExport()
++}
++
++/** Only the iOS host installs the exporter. All state changes run on the main thread. */
++object LoomExport {
++    var bridge: LoomExportBridge? = null
++    internal val busy = mutableStateOf(false)
++    internal val message = mutableStateOf("")
++
++    internal fun start(path: String, stabilize: Boolean) {
++        val exporter = bridge ?: return
++        if (busy.value) return
++        busy.value = true
++        message.value = "Обработка… Оставьте LoomVision открытым."
++        exporter.exportCopy(path, stabilize)
++    }
++
++    fun progress(percent: Int) {
++        if (busy.value) message.value = "Видео: $percent % · Оставьте LoomVision открытым"
++    }
++
++    fun finish(message: String) {
++        this.message.value = message
++        busy.value = false
++    }
++}
+ 
+ /**
+  * Platform hooks for the shared media destination. The iOS host installs them;
+diff --git a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
+index 25b9116..fc054a2 100755
+--- a/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
++++ b/android/CyanBridge/shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared/ui/recordings/SyncedMediaGalleryScreen.kt
+@@ -55,6 +55,7 @@ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.text.style.TextAlign
+ import androidx.compose.ui.unit.dp
+ import com.fersaiyan.cyanbridge.shared.recordings.SyncedMediaItem
++import com.fersaiyan.cyanbridge.shared.platform.LoomExport
+ import com.fersaiyan.cyanbridge.shared.generated.resources.*
+ import com.fersaiyan.cyanbridge.shared.ui.components.CyanBridgeLoadingIndicator
+ import org.jetbrains.compose.resources.ExperimentalResourceApi
+@@ -102,6 +103,27 @@ fun SyncedMediaGalleryScreen(
+                     Column(
+                         modifier = Modifier.padding(8.dp),
+                     ) {
++                        val chosen = selectedItems.singleOrNull()
++                        if (LoomExport.bridge != null && chosen != null &&
++                            chosen.contentUriString.substringAfterLast('.').lowercase() in
++                                setOf("jpg", "jpeg", "mp4", "mov")
++                        ) {
++                            val options = if (chosen.isVideo) listOf(true, false) else listOf(false)
++                            for (stabilize in options) {
++                                DropdownMenuItem(
++                                    enabled = !LoomExport.busy.value,
++                                    text = { Text(when {
++                                        stabilize -> "Улучшить и стабилизировать · обрезка краёв"
++                                        chosen.isVideo -> "Улучшить видео · полный кадр"
++                                        else -> "Улучшить и увеличить фото до 2×"
++                                    }) },
++                                    onClick = {
++                                        selectedItems = emptySet()
++                                        LoomExport.start(chosen.contentUriString, stabilize)
++                                    },
++                                )
++                            }
++                        }
+                         DropdownMenuItem(
+                             text = { Text(stringResource(Res.string.media_share), style = MaterialTheme.typography.bodyLarge) },
+                             onClick = {
+@@ -118,6 +140,7 @@ fun SyncedMediaGalleryScreen(
+                         )
+                         DropdownMenuItem(
+                             text = { Text(stringResource(Res.string.media_delete), style = MaterialTheme.typography.bodyLarge) },
++                            enabled = !LoomExport.busy.value,
+                             onClick = {
+                                 onDeleteItems(selectedItems.toList())
+                                 selectedItems = emptySet()
+@@ -204,11 +227,19 @@ fun SyncedMediaGalleryScreen(
+                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                     shape = MaterialTheme.shapes.large,
+                 ) {
+-                    Text(
+-                        text = folderHint,
+-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+-                        style = MaterialTheme.typography.bodyMedium,
+-                    )
++                    Column {
++                        Text(
++                            text = if (LoomExport.bridge == null) folderHint else
++                                LoomExport.message.value.ifBlank { "$folderHint\nУдерживайте файл, чтобы сохранить улучшенную копию в «Фото»." },
++                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
++                            style = MaterialTheme.typography.bodyMedium,
++                        )
++                        if (LoomExport.busy.value) {
++                            androidx.compose.material3.TextButton(onClick = { LoomExport.bridge?.cancelExport() }) {
++                                Text("Отменить обработку")
++                            }
++                        }
++                    }
+                 }
+             }
+             when {
+diff --git a/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift b/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
+index 0fe6df3..2f5ba0e 100755
+--- a/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
++++ b/ios/CyanBridgeKMPHost/CyanBridgeKMPHostApp.swift
+@@ -1,5 +1,9 @@
+ import SwiftUI
+ import CyanBridgeShared
++import CoreImage
++import ImageIO
++import Photos
++import AVFoundation
+ 
+ @main
+ struct CyanBridgeKMPHostApp: App {
+@@ -8,6 +12,7 @@ struct CyanBridgeKMPHostApp: App {
+ 
+     init() {
+         Self.keepRequestsOffTheDisk()
++        LoomExport.shared.bridge = LoomMediaExporter()
+         VendorGlassesSetup.register()
+         SdkGlassesSetup.register()
+         IosSecurityBridgeImpl.register()
+@@ -90,3 +95,75 @@ struct ComposeView: UIViewControllerRepresentable {
+ 
+     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
+ }
++
++/// User-initiated offline processing. Never write into the synced media directory.
++private final class LoomMediaExporter: NSObject, LoomExportBridge {
++    private let queue = DispatchQueue(label: "loomvision.media", qos: .userInitiated)
++    private var active: LoomRenderer?
++    private var previousIdle = false
++
++    func exportCopy(path: String, stabilize: Bool) {
++        guard active == nil else { return }
++        let job = LoomRenderer()
++        active = job
++        previousIdle = UIApplication.shared.isIdleTimerDisabled
++        UIApplication.shared.isIdleTimerDisabled = true
++        let input = URL(fileURLWithPath: path)
++        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
++            guard status == .authorized || status == .limited else {
++                self.finish("Разрешите добавлять снимки в «Фото» в настройках iPhone.")
++                return
++            }
++            let video = ["mp4", "mov"].contains(input.pathExtension.lowercased())
++            let output = self.temporary(video ? "mp4" : "jpg")
++            self.queue.async {
++                do {
++                    if video {
++                        try job.video(input, output, stabilize: stabilize) { percent in
++                            DispatchQueue.main.async {
++                                if self.active === job { LoomExport.shared.progress(percent: Int32(percent)) }
++                            }
++                        }
++                    } else {
++                        try job.photo(input, output)
++                    }
++                    DispatchQueue.main.async {
++                        guard !job.cancelled else {
++                            self.finish("Обработка отменена.", removing: output)
++                            return
++                        }
++                        self.save(output, video: video)
++                    }
++                } catch {
++                    self.finish(job.cancelled ? "Обработка отменена." :
++                        "Не удалось создать копию. Проверьте формат и свободное место.", removing: output)
++                }
++            }
++        }
++    }
++
++    func cancelExport() { active?.cancel() }
++
++    private func temporary(_ ext: String) -> URL {
++        FileManager.default.temporaryDirectory
++            .appendingPathComponent("LoomVision-\(UUID().uuidString)").appendingPathExtension(ext)
++    }
++
++    private func save(_ url: URL, video: Bool) {
++        PHPhotoLibrary.shared().performChanges({
++            let request = PHAssetCreationRequest.forAsset()
++            request.addResource(with: video ? .video : .photo, fileURL: url, options: nil)
++        }, completionHandler: { success, _ in
++            self.finish(success ? "Копия сохранена в «Фото»." : "Не удалось сохранить копию в «Фото».", removing: url)
++        })
++    }
++
++    private func finish(_ message: String, removing url: URL? = nil) {
++        if let url { try? FileManager.default.removeItem(at: url) }
++        DispatchQueue.main.async {
++            UIApplication.shared.isIdleTimerDisabled = self.previousIdle
++            self.active = nil
++            LoomExport.shared.finish(message: message)
++        }
++    }
++}
+diff --git a/ios/QCSDKDemo.xcodeproj/project.pbxproj b/ios/QCSDKDemo.xcodeproj/project.pbxproj
+index 3244054..053b5e4 100755
+--- a/ios/QCSDKDemo.xcodeproj/project.pbxproj
++++ b/ios/QCSDKDemo.xcodeproj/project.pbxproj
+@@ -34,6 +34,7 @@
+ 		AA9999A22E40000000B03938 /* GlassesMediaDownloader.m in Sources */ = {isa = PBXBuildFile; fileRef = AA9999A12E40000000B03938 /* GlassesMediaDownloader.m */; };
+ 		BB9E74E1FE /* MediaGalleryViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = BB48D45A88 /* MediaGalleryViewController.m */; };
+ 		CB2000012F00000100CB0001 /* CyanBridgeKMPHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2000022F00000100CB0001 /* CyanBridgeKMPHostApp.swift */; };
++		AC1111112222333344445555 /* LoomRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC1111112222333344445556 /* LoomRenderer.swift */; };
+ 		CB2000112F00000100CB0001 /* QCSDKGlassesBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2000122F00000100CB0001 /* QCSDKGlassesBridge.swift */; };
+ 		CB2000132F00000100CB0001 /* IosSecurityBridgeImpl.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2000142F00000100CB0001 /* IosSecurityBridgeImpl.swift */; };
+ 		CB2000152F00000100CB0001 /* LocalModelBridgeImpl.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2000162F00000100CB0001 /* LocalModelBridgeImpl.swift */; };
+@@ -160,6 +161,7 @@
+ 		BB48D45A88 /* MediaGalleryViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MediaGalleryViewController.m; sourceTree = "<group>"; };
+ 		BBEA4D0FAD /* MediaGalleryViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MediaGalleryViewController.h; sourceTree = "<group>"; };
+ 		CB2000022F00000100CB0001 /* CyanBridgeKMPHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CyanBridgeKMPHostApp.swift; sourceTree = "<group>"; };
++		AC1111112222333344445556 /* LoomRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoomRenderer.swift; sourceTree = "<group>"; };
+ 		CB2000032F00000100CB0001 /* CyanBridgeKMPHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CyanBridgeKMPHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		CB20000D2F00000100CB0001 /* CyanBridgeKMPHost.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CyanBridgeKMPHost.entitlements; sourceTree = "<group>"; };
+ 		CB2000122F00000100CB0001 /* QCSDKGlassesBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QCSDKGlassesBridge.swift; sourceTree = "<group>"; };
+@@ -321,6 +323,7 @@
+ 			isa = PBXGroup;
+ 			children = (
+ 				CB2000022F00000100CB0001 /* CyanBridgeKMPHostApp.swift */,
++				AC1111112222333344445556 /* LoomRenderer.swift */,
+ 				CB2000122F00000100CB0001 /* QCSDKGlassesBridge.swift */,
+ 				CB4000012F00000100CB0001 /* MoyoungGlassesBridge.swift */,
+ 				CB4000032F00000100CB0001 /* MetaGlassesBridge.swift */,
+@@ -665,6 +668,7 @@
+ 			buildActionMask = 2147483647;
+ 			files = (
+ 				CB2000012F00000100CB0001 /* CyanBridgeKMPHostApp.swift in Sources */,
++				AC1111112222333344445555 /* LoomRenderer.swift in Sources */,
+ 				CB7300022F00000100CB0001 /* CyanBridgeIntents.swift in Sources */,
+ 				CB2000112F00000100CB0001 /* QCSDKGlassesBridge.swift in Sources */,
+ 				CB4000022F00000100CB0001 /* MoyoungGlassesBridge.swift in Sources */,
